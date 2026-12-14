@@ -1,21 +1,17 @@
 """
 ===============================================================================
-ICT EUR/USD & GBP/USD — CLOUD TELEGRAM BOT (v3.0 · KHÔNG CẦN TREO MÁY TÍNH)
+ICT EUR/USD & GBP/USD — CLOUD TELEGRAM BOT (v3.1 · TỰ ĐỘNG HÓA GOOGLE SHEETS)
 ===============================================================================
 Chạy 100% miễn phí trên GitHub Actions (không cần mở máy tính, không cần MT5,
 không cần thuê VPS, không cần mua TradingView Pro).
 
-Tối ưu chuyên biệt cho cặp đôi Forex ICT kinh điển: EUR/USD & GBP/USD
-  1. Dữ liệu thị trường miễn phí (Yahoo Finance: EURUSD=X, GBPUSD=X, DX-Y.NYB)
-  2. Đa khung HTF (H4/H1 Bias) -> LTF (M5/M15 Entry) lọc nhiễu tối đa
-  3. SMT 3 chiều: EUR/USD <-> GBP/USD + DXY ngược pha -> Tự chỉ ra ĐÚNG 1 CẶP nên đánh
-  4. 2 Mẫu hình ít nhiễu nhất: Unicorn (Breaker + FVG + 50% CE) & London/NY Silver Bullet
-  5. Tự tính Cent Lot Exness ($100 = 10,000 USC | 1 cent lot = $0.10/pip)
-  6. Hiển thị 100% Giờ Việt Nam (GMT+7), tự động đổi giờ Hè/Đông Mỹ
-
-Chạy thử cục bộ (nếu muốn):
-    pip install yfinance pandas requests tzdata
-    python ict_eugu_cloud_bot.py
+Nâng cấp v3.1:
+  - Tự động ghi mọi tín hiệu Cấp 3 (Số Lot, Entry, SL, TP1, TP2, SMT/HTF) vào
+    Google Sheets "Thống Kê Lịch Sử Giao Dịch ICT (EU & GU · Exness Cent)".
+  - Chống trùng lặp tín hiệu trên cả Google Sheets lẫn Telegram.
+  - Tự động theo dõi các lệnh đang mở trên Google Sheets mỗi 5 phút: khi giá
+    chạm SL, chốt 50% TP1 + hòa vốn, hoặc chạm đủ TP2 (3R), bot tự điền Giá Đóng,
+    Trạng thái vào Google Sheets và gửi báo cáo kết quả về Telegram.
 ===============================================================================
 """
 
@@ -37,6 +33,7 @@ import yfinance as yf
 # =============================================================================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "DIEN_BOT_TOKEN_NEU_CHAY_MAY_TINH")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "DIEN_CHAT_ID_NEU_CHAY_MAY_TINH")
+SHEETS_WEBHOOK_URL = os.getenv("SHEETS_WEBHOOK_URL", "").strip()
 
 # Quản trị vốn Exness Standard Cent ($100 = 10,000 USC | 1 cent lot FX = $0.10/pip)
 BALANCE_USC = float(os.getenv("BALANCE_USC", "10000"))
@@ -94,6 +91,7 @@ SPECS: list[FxSpec] = [
     ),
 ]
 
+SYM_TO_KEY = {s.exness_sym: s.key for s in SPECS}
 PIP_SIZE = 0.0001
 USD_PER_PIP_PER_CENT_LOT = 0.10  # Exness Standard Cent: 1 cent lot = 1,000 units = $0.10/pip
 
@@ -109,7 +107,7 @@ class EntryZone:
 
 
 # =============================================================================
-# 3. TIỆN ÍCH TELEGRAM, QUY ĐỔI GIỜ VIỆT NAM & TẢI DỮ LIỆU CLOUD
+# 3. TIỆN ÍCH TELEGRAM, GOOGLE SHEETS WEBHOOK & TẢI DỮ LIỆU CLOUD
 # =============================================================================
 def ny_range_to_vn(dt_ny: datetime, sh: int, sm: int, eh: int, em: int) -> str:
     s_vn = dt_ny.replace(hour=sh, minute=sm, second=0, microsecond=0).astimezone(TZ_VN)
@@ -145,6 +143,145 @@ def send_telegram(text: str) -> bool:
     except requests.RequestException as exc:
         log.error("Lỗi kết nối Telegram: %s", exc)
         return False
+
+
+def sheets_post(payload: dict) -> Optional[dict]:
+    if not SHEETS_WEBHOOK_URL:
+        return None
+    try:
+        resp = requests.post(SHEETS_WEBHOOK_URL, json=payload, timeout=20, allow_redirects=True)
+        if resp.status_code != 200:
+            log.error("Lỗi Google Sheets POST (%s): %s", resp.status_code, resp.text[:200])
+            return None
+        return resp.json()
+    except Exception as exc:
+        log.error("Lỗi kết nối Google Sheets POST: %s", exc)
+        return None
+
+
+def sheets_get_open_trades() -> list[dict]:
+    if not SHEETS_WEBHOOK_URL:
+        return []
+    try:
+        resp = requests.get(SHEETS_WEBHOOK_URL, timeout=20, allow_redirects=True)
+        if resp.status_code != 200:
+            log.error("Lỗi Google Sheets GET (%s): %s", resp.status_code, resp.text[:200])
+            return []
+        data = resp.json()
+        return data.get("open_trades", []) if data.get("ok") else []
+    except Exception as exc:
+        log.error("Lỗi kết nối Google Sheets GET: %s", exc)
+        return []
+
+
+def sync_open_trades_with_sheets(data_m5: dict[str, Optional[pd.DataFrame]], dt_vn: datetime) -> None:
+    """
+    Tự động kiểm tra các lệnh đang mở trên Google Sheets (cột Giá Đóng còn trống).
+    Mô phỏng đúng chiến lược Exness Cent:
+      - Chạm SL trước TP1 -> Đóng tại SL (Thua, -1R)
+      - Chạm TP1 (1.5R) rồi chạm TP2 (3R) -> Đóng trung bình (TP1+TP2)/2 (Thắng, +2.25R)
+      - Chạm TP1 (1.5R) rồi quay về Entry (BE) -> Đóng trung bình (TP1+Entry)/2 (Thắng, +0.75R)
+    """
+    open_trades = sheets_get_open_trades()
+    if not open_trades:
+        return
+
+    for tr in open_trades:
+        pair = tr.get("pair", "")
+        key = SYM_TO_KEY.get(pair)
+        if not key:
+            continue
+        df5 = data_m5.get(key)
+        if df5 is None or df5.empty:
+            continue
+
+        try:
+            date_s = str(tr.get("date", "")).strip()
+            time_s = str(tr.get("time_vn", "")).strip() or "00:00"
+            if "/" in date_s:
+                entry_dt_vn = datetime.strptime(f"{date_s} {time_s}", "%d/%m/%Y %H:%M").replace(tzinfo=TZ_VN)
+            else:
+                entry_dt_vn = datetime.strptime(f"{date_s} {time_s}", "%Y-%m-%d %H:%M").replace(tzinfo=TZ_VN)
+            entry_dt_ny = entry_dt_vn.astimezone(TZ_NY)
+        except Exception:
+            continue
+
+        after = df5[df5["dt_ny"] > entry_dt_ny]
+        if after.empty:
+            continue
+
+        direction = tr.get("direction", "").upper()
+        entry = float(tr.get("entry", 0))
+        sl = float(tr.get("sl", 0))
+        tp1 = float(tr.get("tp1", 0))
+        tp2 = float(tr.get("tp2", 0))
+        row_num = int(tr.get("row", 0))
+        if not (entry and sl and tp1 and tp2 and row_num >= 2):
+            continue
+
+        tp1_hit = False
+        close_price: Optional[float] = None
+        status = ""
+        auto_note = ""
+
+        for _, bar in after.iterrows():
+            hi, lo = float(bar["high"]), float(bar["low"])
+            if direction == "BUY":
+                if not tp1_hit:
+                    if lo <= sl:
+                        close_price, status, auto_note = sl, "Thua", "[Auto: Chạm SL]"
+                        break
+                    if hi >= tp1:
+                        tp1_hit = True
+                        if hi >= tp2:
+                            close_price, status, auto_note = round((tp1 + tp2) * 0.5, 5), "Thắng", "[Auto: 50% TP1 + 50% TP2]"
+                            break
+                else:
+                    if hi >= tp2:
+                        close_price, status, auto_note = round((tp1 + tp2) * 0.5, 5), "Thắng", "[Auto: 50% TP1 + 50% TP2]"
+                        break
+                    if lo <= entry:
+                        close_price, status, auto_note = round((tp1 + entry) * 0.5, 5), "Thắng", "[Auto: 50% TP1 + 50% BE]"
+                        break
+            elif direction == "SELL":
+                if not tp1_hit:
+                    if hi >= sl:
+                        close_price, status, auto_note = sl, "Thua", "[Auto: Chạm SL]"
+                        break
+                    if lo <= tp1:
+                        tp1_hit = True
+                        if lo <= tp2:
+                            close_price, status, auto_note = round((tp1 + tp2) * 0.5, 5), "Thắng", "[Auto: 50% TP1 + 50% TP2]"
+                            break
+                else:
+                    if lo <= tp2:
+                        close_price, status, auto_note = round((tp1 + tp2) * 0.5, 5), "Thắng", "[Auto: 50% TP1 + 50% TP2]"
+                        break
+                    if hi >= entry:
+                        close_price, status, auto_note = round((tp1 + entry) * 0.5, 5), "Thắng", "[Auto: 50% TP1 + 50% BE]"
+                        break
+
+        if close_price is not None:
+            res = sheets_post({
+                "action": "close_trade",
+                "row": row_num,
+                "close_price": close_price,
+                "status": status,
+                "append_note": auto_note,
+            })
+            if res and res.get("ok") and res.get("status") == "closed":
+                pips = ((close_price - entry) if direction == "BUY" else (entry - close_price)) / PIP_SIZE
+                lot = float(tr.get("lot", 0))
+                pnl_usc = pips * lot * 10.0
+                icon = "✅" if status == "Thắng" else "❌"
+                send_telegram(
+                    f"{icon} <b>[TỰ ĐỘNG CHỐT SHEET · DÒNG #{row_num}] {pair} {direction}</b>\n"
+                    f"• Lúc <code>{dt_vn.strftime('%H:%M')} VN</code> | Trạng thái: <b>{status}</b> {auto_note}\n"
+                    f"• Entry: <code>{entry:.5f}</code> → Giá đóng TB: <code>{close_price:.5f}</code>\n"
+                    f"• Kết quả: <b>{pips:+.1f} pips</b> (<b>{pnl_usc:+.1f} USC</b> | <b>${pnl_usc/100:+.2f}</b>)\n"
+                    f"• Bảng Báo Cáo Tổng Quan & Biểu đồ Drawdown đã tự động cập nhật."
+                )
+                log.info("Đã tự động đóng lệnh dòng #%s trên Google Sheets (%s %s)", row_num, pair, status)
 
 
 def download_ohlc(ticker: str, interval: str, period: str) -> Optional[pd.DataFrame]:
@@ -205,11 +342,20 @@ def get_session(dt_ny: datetime) -> dict:
     else:
         label = "Ngoài giờ vàng"
 
+    # Khớp chính xác danh sách Dropdown cột Phiên trên Google Sheets
+    if in_ny_sb:
+        sheet_session = "NY Silver Bullet (22h-23h)"
+    elif in_ny_kz:
+        sheet_session = "NY AM (19h-22h)"
+    else:
+        sheet_session = "London (14h-17h)"
+
     return {
         "in_active": in_lon_kz or in_ny_kz or in_ny_sb,
         "in_sb": in_lon_sb or in_ny_sb,
         "in_macro": in_macro,
         "label": label,
+        "sheet_session": sheet_session,
     }
 
 
@@ -233,7 +379,6 @@ def compute_htf_bias(df_h1: pd.DataFrame) -> tuple[str, str]:
     h1_closed = df_h1.iloc[:-1]
     h1_bias = _bias(h1_closed)
 
-    # Tổng hợp nến H4 từ H1
     d4 = df_h1.set_index("dt_ny").resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
     h4_bias = _bias(d4.iloc[:-1]) if len(d4) >= 25 else h1_bias
     return h4_bias, h1_bias
@@ -275,10 +420,6 @@ def detect_fresh_smt(
     df_dxy: Optional[pd.DataFrame],
     comp_name: str,
 ) -> Optional[tuple[str, str, bool]]:
-    """
-    Phát hiện SMT giữa EUR/USD và GBP/USD (+ DXY ngược pha).
-    Trả về (direction, label, is_brand_new_bar).
-    """
     if df_comp is None:
         return None
     m = df_main.iloc[:-1][["dt_ny", "high", "low"]]
@@ -344,7 +485,6 @@ def find_active_zones(df_closed: pd.DataFrame, h1_bias: str) -> list[EntryZone]:
                     is_uni, z_top, z_bot = True, max(f_top, bb_top), min(f_bot, bb_bot)
                     break
             if is_uni or in_sb:
-                # Kiểm tra chưa bị phá thủng đáy hộp sau khi hình thành
                 after = df_closed.iloc[idx + 1 :]
                 if after.empty or (after["close"] >= z_bot).all():
                     zones.append(EntryZone("BUY", "UNICORN" if is_uni else "SILVER BULLET", z_top, z_bot, (z_top + z_bot) * 0.5, n - 1 - idx))
@@ -422,10 +562,16 @@ def run_once() -> None:
 
     # 1. CHẾ ĐỘ CHẠY THỬ (Bấm nút Run workflow thủ công trên GitHub)
     if FORCE_TEST_REPORT:
+        sheet_status = "⚠️ Chưa cấu hình Secret SHEETS_WEBHOOK_URL"
+        if SHEETS_WEBHOOK_URL:
+            ping = sheets_post({"action": "ping"})
+            sheet_status = "✅ Đã kết nối tự động Google Sheets" if (ping and ping.get("ok")) else "❌ Không kết nối được Google Sheets (kiểm tra lại Web App URL)"
+
         lines = [
-            f"✅ <b>KIỂM TRA KẾT NỐI CLOUD BOT EU & GU THÀNH CÔNG</b>",
+            f"✅ <b>KIỂM TRA KẾT NỐI CLOUD BOT EU & GU (v3.1) THÀNH CÔNG</b>",
             f"• Giờ Việt Nam: <code>{dt_vn.strftime('%H:%M · %d/%m/%Y')} (GMT+7)</code>",
             f"• Phiên hiện tại: <b>{sess['label']}</b>",
+            f"• Google Sheets: <b>{sheet_status}</b>",
             f"• Lịch vàng hôm nay: London <code>{ny_range_to_vn(dt_ny, 2, 0, 5, 0)}</code> | Mỹ <code>{ny_range_to_vn(dt_ny, 7, 0, 11, 0)}</code>",
             "",
         ]
@@ -441,6 +587,9 @@ def run_once() -> None:
             )
         send_telegram("\n".join(lines))
         return
+
+    # 1B. TỰ ĐỘNG KIỂM TRA & CHỐT CÁC LỆNH ĐANG MỞ TRÊN GOOGLE SHEETS
+    sync_open_trades_with_sheets(data_m5, dt_vn)
 
     # 2. CẢNH BÁO CẤP 1 — NHẮC TRƯỚC 10 PHÚT MỞ PHIÊN (KHỚP ĐÚNG NHỊP 5 PHÚT)
     hhmm = dt_ny.hour * 100 + dt_ny.minute
@@ -498,7 +647,7 @@ def run_once() -> None:
         # Kiểm tra SMT EU <-> GU + DXY
         smt = detect_fresh_smt(df5, data_m5[spec.comp_key], df_dxy, spec.comp_key)
         smt_label = smt[1] if smt else "Chưa có SMT gần đây"
-        if smt and smt[2]:  # Chỉ bắn thông báo Cấp 2 đúng lúc pivot SMT vừa xác nhận
+        if smt and smt[2]:
             send_telegram(
                 f"🔎 <b>[CẤP 2 · PHÂN KỲ SMT] {spec.key}</b>\n"
                 f"• Lúc <code>{dt_vn.strftime('%H:%M')} VN</code> · {smt_label}\n"
@@ -513,7 +662,6 @@ def run_once() -> None:
         z = zones[-1]
         is_buy = z.direction == "BUY"
 
-        # Nếu vùng Entry vừa mới hình thành ở nến vừa đóng -> Báo Cấp 2
         if z.bar_age == 0:
             send_telegram(
                 f"🎯 <b>[CẤP 2 · SETUP MỚI] {z.model} {z.direction} — {spec.key}</b>\n"
@@ -523,7 +671,6 @@ def run_once() -> None:
                 f"• SMT: {smt_label}"
             )
 
-        # Nếu giá hiện tại đang hồi sát vùng Entry -> Báo Cấp 3 kèm thông số đặt lệnh Exness Cent
         approach_dist = atr_now * APPROACH_ATR_MULT
         near_buy = is_buy and (z.bottom < cur_price <= z.top + approach_dist) and (last_c["close"] < last_c["open"])
         near_sell = (not is_buy) and (z.bottom - approach_dist <= cur_price < z.top) and (last_c["close"] > last_c["open"])
@@ -543,6 +690,31 @@ def run_once() -> None:
             risk_usd, sl_pips, cent_lot = calc_cent_lot(spec, z.ce50, sl)
             half_lot = max(0.01, round(cent_lot * 0.5, 2))
 
+            # Tự động ghi vào Google Sheets (kèm chống trùng lặp)
+            sheet_note_line = ""
+            if SHEETS_WEBHOOK_URL:
+                sheet_model = "Unicorn" if z.model == "UNICORN" else "Silver Bullet"
+                sheet_res = sheets_post({
+                    "action": "log_signal",
+                    "date": dt_vn.strftime("%Y-%m-%d"),
+                    "time_vn": dt_vn.strftime("%H:%M"),
+                    "session": sess["sheet_session"],
+                    "pair": spec.exness_sym,
+                    "model": sheet_model,
+                    "direction": z.direction,
+                    "lot": cent_lot,
+                    "entry": round(z.ce50, 5),
+                    "sl": round(sl, 5),
+                    "tp1": round(tp1, 5),
+                    "tp2": round(tp2, 5),
+                    "note": f"H4 {h4_bias}/H1 {h1_bias} | {smt_label}",
+                })
+                if sheet_res and sheet_res.get("ok"):
+                    if sheet_res.get("status") == "duplicate":
+                        log.info("Tín hiệu %s %s đã được ghi trước đó (dòng #%s) — bỏ qua gửi trùng.", spec.exness_sym, z.direction, sheet_res.get("row"))
+                        continue
+                    sheet_note_line = f"\n• <b>Google Sheets:</b> ✅ Đã tự động ghi Nhật Ký (Dòng #{sheet_res.get('row')})"
+
             send_telegram(
                 f"🚨 <b>[CẤP 3 · SẮP VÀO LỆNH {'MUA' if is_buy else 'BÁN'}] {spec.key} ({spec.exness_sym})</b>\n"
                 f"• Lúc <code>{dt_vn.strftime('%H:%M')} VN</code> | <b>{z.model}</b> · {sess['label']}\n"
@@ -554,6 +726,7 @@ def run_once() -> None:
                 f"• <b>Chốt lời:</b> TP1 (1.5R) <code>{tp1:.5f}</code> | TP2 (3R) <code>{tp2:.5f}</code>\n"
                 f"• <b>Lot Exness Cent ($100):</b> <code>{cent_lot:.2f} cent lot</code> (Risk ${risk_usd:.2f})\n"
                 f"  ↳ Chia lệnh trên app Exness: Chốt <code>{half_lot:.2f}</code> tại TP1 & dời hòa vốn, nuôi <code>{half_lot:.2f}</code> về TP2."
+                + sheet_note_line
             )
             log.info("Đã gửi cảnh báo Cấp 3 Cloud: %s %s %s", spec.key, z.model, z.direction)
 
