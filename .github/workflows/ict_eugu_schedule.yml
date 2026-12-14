@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       test_report:
-        description: "Gửi tin nhắn báo cáo thử nghiệm về Telegram ngay lập tức (true/false)"
+        description: "Gửi tin nhắn kiểm tra kết nối Telegram & Google Sheets ngay lập tức (true/false)"
         required: false
         default: "true"
 
@@ -29,10 +29,11 @@ jobs:
       - name: Cài đặt thư viện
         run: pip install yfinance pandas requests tzdata
 
-      - name: Chạy quét tín hiệu ICT (EUR/USD & GBP/USD)
+      - name: Chạy quét tín hiệu ICT (EUR/USD & GBP/USD) & Đồng bộ Google Sheets
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SHEETS_WEBHOOK_URL: ${{ secrets.SHEETS_WEBHOOK_URL }}
           BALANCE_USC: "10000"
           RISK_PCT: "1.5"
           FORCE_TEST_REPORT: ${{ github.event.inputs.test_report || 'false' }}
