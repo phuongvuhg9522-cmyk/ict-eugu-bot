@@ -1,0 +1,39 @@
+name: ICT EU & GU Cloud Signal Bot (GitHub Actions)
+
+on:
+  schedule:
+    # Tự động quét mỗi 5 phút từ Thứ 2 đến Thứ 6 trong đúng 2 khung giờ vàng (UTC):
+    # - London Open KZ (bao gồm cả mùa Hè EDT & mùa Đông EST): 05:50 - 10:05 UTC (12:50 - 17:05 VN)
+    # - NY AM + Silver Bullet (bao gồm cả mùa Hè & mùa Đông):  10:50 - 16:05 UTC (17:50 - 23:05 VN)
+    - cron: "*/5 6-10 * * 1-5"
+    - cron: "*/5 11-16 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      test_report:
+        description: "Gửi tin nhắn báo cáo thử nghiệm về Telegram ngay lập tức (true/false)"
+        required: false
+        default: "true"
+
+jobs:
+  scan-ict-eugu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tải mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cài đặt thư viện
+        run: pip install yfinance pandas requests tzdata
+
+      - name: Chạy quét tín hiệu ICT (EUR/USD & GBP/USD)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BALANCE_USC: "10000"
+          RISK_PCT: "1.5"
+          FORCE_TEST_REPORT: ${{ github.event.inputs.test_report || 'false' }}
+        run: python ict_eugu_cloud_bot.py
